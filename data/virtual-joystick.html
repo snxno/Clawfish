@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Joystick Jog</title>
+    <style>
+      :root { --accent: #7a0e0e; --fg: #e6e6e6; --grid:#8888; }
+      body { margin: 0; padding: 8px; font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; color: var(--fg); overscroll-behavior: none; touch-action: none; user-select: none; }
+      .panel { border: 1px solid #333; border-radius: 6px; background:#1b1b1b; }
+      .panel-head { background: var(--accent); color: #fff; padding: 6px 10px; border-top-left-radius:6px; border-top-right-radius:6px; font-weight: 600; display:flex; align-items:center; gap:8px }
+      .panel-body { padding: 10px; }
+      .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:6px 0 }
+      button { padding:6px 10px; background:#2a2a2a; color:#dcdcdc; border:1px solid #666; border-radius:4px; cursor:pointer }
+      button:hover{ background:#3a3a3a }
+      .joy-wrap { display:flex; justify-content:center; align-items:center; padding:10px; }
+      .joy { position:relative; width:320px; max-width:95vw; aspect-ratio:1/1; background:#111; border-radius:50%; border:2px solid #aaa; touch-action: none; }
+      .ring { position:absolute; inset:8%; border-radius:50%; border:2px solid #888; opacity:.8 }
+      .axes { position:absolute; inset:0; }
+      .axes::before, .axes::after { content:""; position:absolute; left:50%; top:0; bottom:0; border-left:1px dashed var(--grid); }
+      .axes::after { top:50%; left:0; right:0; height:0; border-left:none; border-top:1px dashed var(--grid); }
+      .labels { position:absolute; inset:0; color:#cfcfcf; font-weight:600; font-size:14px }
+      .labels span { position:absolute }
+      .labels .xp { right:6px; top:50%; transform:translateY(-50%) }
+      .labels .xm { left:6px; top:50%; transform:translateY(-50%) }
+      .labels .yp { top:6px; left:50%; transform:translateX(-50%) }
+      .labels .ym { bottom:6px; left:50%; transform:translateX(-50%) }
+      .knob { position:absolute; width:26%; aspect-ratio:1/1; border-radius:50%; background:var(--accent); border:2px solid #d0d0d0; left:50%; top:50%; transform:translate(-50%,-50%); display:flex; align-items:center; justify-content:center; pointer-events:none }
+      .knob::after{ content:""; width:24%; aspect-ratio:1/1; border-radius:50%; background:#fff }
+      .grid { height:1px; background:var(--grid) }
+      .sep { height:1px; background:#333; margin:6px 0 }
+    </style>
+  </head>
+  <body>
+    <div class="panel">
+      <div class="panel-head">Joystick Jog</div>
+      <div class="panel-body">
+        <div class="joy-wrap">
+          <div id="joy" class="joy">
+            <div class="axes"></div>
+            <div class="ring"></div>
+            <div class="labels">
+              <span class="xp">X+</span>
+              <span class="xm">X-</span>
+              <span class="yp">Y+</span>
+              <span class="ym">Y-</span>
+            </div>
+            <div id="knob" class="knob"></div>
+          </div>
+        </div>
+
+        <!-- Jog mode and Home controls removed per request -->
+        <div class="row">
+          <div>Actions</div>
+          <button id="catchBtn" style="background:#5a0; border-color:#7c7">Catch</button>
+          <button id="releaseBtn" style="background:#a33; border-color:#d88">Release</button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      // Helper: post message to WebUI
+      function send(msg){ window.parent.postMessage(msg,'*'); }
+      function sendCmd(content){ send({type:'cmd', target:'webui', id:'vjog', content}); }
+
+      // Basic jog parameters
+      let mode = 'XY';
+      let feedXY = 1560; // +30% mm/min
+      let feedZ  = 780;  // +30% mm/min
+      const RATE_MS = 100;   // send period
+      const DEAD = 0.08;     // dead-zone radius (0..1)
+
+      const joy  = document.getElementById('joy');
+      const knob = document.getElementById('knob');
+      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+      let dragging = false;
+      let ready = false; // only send jog after reset+unlock
+      let dxCur = 0, dyCur = 0; // latest normalized vector
+      let rafActive = false;
+      let lastSent = 0;
+
+      function polarToCommand(dx, dy){
+        // dead-zone
+        const mag = Math.hypot(dx,dy);
+        if (mag < DEAD) return null;
+        // expo for smoother feel
+        const expo = Math.pow(mag, 1.2);
+        const gainXY = 2.0 * expo; // mm / tick at edge
+        const gainZ  = 1.0 * expo;
+        if(mode === 'Z'){
+          const m = -dy * gainZ; // up = +Z
+          return {cmd:`G91\nG1 Z${m.toFixed(3)} F${feedZ}\nG90`};
+        } else {
+          const x = dx * gainXY; // right +
+          const y = -dy * gainXY; // up +
+          return {cmd:`G91\nG1 X${x.toFixed(3)} Y${y.toFixed(3)} F${feedXY}\nG90`};
+        }
+      }
+
+      function loop(ts){
+        if(!rafActive) return;
+        if(!lastSent || ts - lastSent >= RATE_MS){
+          if (!ready) { requestAnimationFrame(loop); return; }
+          const c = polarToCommand(dxCur, dyCur);
+          if (c) sendCmd(c.cmd);
+          lastSent = ts;
+        }
+        requestAnimationFrame(loop);
+      }
+
+      function startLoop(){ if(rafActive) return; rafActive = true; lastSent = 0; requestAnimationFrame(loop); }
+      function stopLoop(){ rafActive = false; }
+
+      function setMode(m){ mode = m; } // keep API, default XY
+
+      // Home / reset / unlock controls removed per request
+
+      // Catch routine (drop Z, magnet ON, raise Z, magnet OFF)
+      const CATCH_DEPTH_MM = 300;   // how far to drop
+      const CATCH_FEED_XY  = 1200;  // unused here but kept for symmetry
+      const CATCH_FEED_Z   = 600;   // Z move speed
+      const MAG_ON_S       = 1700;  // power for M3 (set to match your mapping)
+      const DWELL_SEC      = 0.5;   // pause at bottom before lifting
+
+      function runCatch(){
+        // stop joystick motion and center knob visually
+        stopLoop(); dxCur=0; dyCur=0; centerKnob();
+        // Compose multi-line GCode script
+        const script = [
+          'G91',
+          `G1 Z-${CATCH_DEPTH_MM.toFixed(3)} F${CATCH_FEED_Z}`,
+          `M3 S${MAG_ON_S}`,
+          `G4 P${DWELL_SEC}`,
+          `G1 Z${CATCH_DEPTH_MM.toFixed(3)} F${CATCH_FEED_Z}`,
+          'M5',
+          'G90'
+        ].join('\n');
+        sendCmd(script);
+      }
+      document.getElementById('catchBtn').onclick = runCatch;
+      document.getElementById('releaseBtn').onclick = ()=>{ sendCmd('M5'); sendCmd('M3 S0'); };
+
+      function centerKnob(){ knob.style.left='50%'; knob.style.top='50%'; }
+
+      // Pointer handling on joystick
+      function handlePoint(clientX, clientY, isDown){
+        const r = joy.getBoundingClientRect();
+        const cx = r.left + r.width/2; const cy = r.top + r.height/2; const rad = r.width/2 * 0.92;
+        let dx = (clientX - cx) / rad; let dy = (clientY - cy) / rad; // -1..1
+        const mag = Math.hypot(dx,dy); if(mag>1){ dx/=mag; dy/=mag; }
+        dxCur = dx; dyCur = dy;
+        knob.style.left = (50 + dx*46) + '%';
+        knob.style.top  = (50 + dy*46) + '%';
+        if(isDown) startLoop();
+      }
+
+      let draggingPtr = null;
+      const onDown = (e)=>{ e.preventDefault(); dragging=true; draggingPtr=e.pointerId; joy.setPointerCapture(e.pointerId); document.body.style.overflow='hidden'; handlePoint(e.clientX,e.clientY,true);} 
+      const onMove = (e)=>{ if(!dragging || e.pointerId!==draggingPtr) return; e.preventDefault(); handlePoint(e.clientX,e.clientY,true);} 
+      const onEnd  = (e)=>{ if(!dragging || e.pointerId!==draggingPtr) return; e.preventDefault(); dragging=false; draggingPtr=null; stopLoop(); dxCur=0; dyCur=0; centerKnob(); document.body.style.overflow=''; } 
+      joy.addEventListener('pointerdown', onDown, {passive:false});
+      joy.addEventListener('pointermove', onMove, {passive:false});
+      joy.addEventListener('pointerup', onEnd, {passive:false});
+      joy.addEventListener('pointercancel', onEnd, {passive:false});
+      joy.addEventListener('lostpointercapture', onEnd, {passive:false});
+
+      // Listen for UI messages (optional; here to allow feed override later)
+      window.addEventListener('message', (ev)=>{
+        const d = ev.data; if(!d || d.target!=='extension') return; // no-op for now
+      });
+
+      // Auto-reset + unlock on panel load (silent)
+      // Ensures controller is Idle before first jog
+      window.addEventListener('load', ()=>{
+        try {
+          send({type:'realtime', target:'webui', id:'vjog', content:'reset'});
+        } catch(e) {}
+        setTimeout(()=>{
+          send({type:'cmd', target:'webui', id:'vjog', content:'$X', noDispatch:true});
+          setTimeout(()=>{ sendCmd('G90'); ready = true; }, 150);
+        }, 300);
+      });
+    </script>
+  </body>
+  </html>
